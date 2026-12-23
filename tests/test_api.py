@@ -227,7 +227,7 @@ def test_translate_handles_invalid_json_without_crashing(caplog):
 
 
 def test_translate_uses_gemini_when_key_configured(monkeypatch, caplog):
-    monkeypatch.setenv("GEMINI_API_KEY", "secret-gemini-key-123")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-secret-gemini-key-123")
     gemini_resp = MagicMock()
     gemini_resp.status = 200
     gemini_resp.read.return_value = json.dumps(
@@ -241,16 +241,82 @@ def test_translate_uses_gemini_when_key_configured(monkeypatch, caplog):
     gemini_cm.__enter__.return_value = gemini_resp
 
     with caplog.at_level(logging.INFO, logger="app.translator"):
-        with patch("app.translator.urllib.request.urlopen", return_value=gemini_cm):
+        with patch("app.translator.urllib.request.urlopen", return_value=gemini_cm) as mock_open:
             response = client.post(
                 "/translate",
                 json={"text": "Hello", "source_language": "en", "target_language": "te"},
             )
 
+    req_obj = mock_open.call_args[0][0]
+    assert req_obj.full_url.startswith("https://generativelanguage.googleapis.com/v1beta/models/")
+    assert req_obj.get_header("X-goog-api-key") == "AIza-secret-gemini-key-123"
     assert response.status_code == 200
     assert response.json()["translated_text"] == "హలో"
     assert response.json()["provider"] == "gemini"
-    assert "secret-gemini-key-123" not in caplog.text
+    assert "AIza-secret-gemini-key-123" not in caplog.text
+
+
+def test_translate_uses_vertex_express_when_aq_key_configured(monkeypatch, caplog):
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.secret-vertex-express-key-789")
+    gemini_resp = MagicMock()
+    gemini_resp.status = 200
+    gemini_resp.read.return_value = json.dumps(
+        {
+            "candidates": [
+                {"content": {"parts": [{"text": "హలో"}]}}
+            ]
+        }
+    ).encode("utf-8")
+    gemini_cm = MagicMock()
+    gemini_cm.__enter__.return_value = gemini_resp
+
+    with caplog.at_level(logging.INFO, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", return_value=gemini_cm) as mock_open:
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    req_obj = mock_open.call_args[0][0]
+    req_body = json.loads(req_obj.data.decode("utf-8"))
+    assert req_obj.full_url.startswith("https://aiplatform.googleapis.com/v1/publishers/google/models/")
+    assert req_obj.get_header("X-goog-api-key") == "AQ.secret-vertex-express-key-789"
+    assert req_body["contents"][0]["role"] == "user"
+    assert response.status_code == 200
+    assert response.json()["translated_text"] == "హలో"
+    assert response.json()["provider"] == "gemini"
+    assert "AQ.secret-vertex-express-key-789" not in caplog.text
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 429])
+def test_translate_gemini_http_errors_fall_back_and_log_safely(monkeypatch, caplog, status_code):
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.secret-vertex-express-key-789")
+    http_err = urllib.error.HTTPError(
+        url="https://aiplatform.googleapis.com",
+        code=status_code,
+        msg="Error",
+        hdrs=None,
+        fp=None,
+    )
+    google_resp = MagicMock()
+    google_resp.status = 200
+    google_resp.read.return_value = json.dumps([[["హలో", "Hello"]]]).encode("utf-8")
+    google_cm = MagicMock()
+    google_cm.__enter__.return_value = google_resp
+
+    with caplog.at_level(logging.WARNING, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", side_effect=[http_err, google_cm]):
+            response = client.post(
+                "/translate",
+                json={"text": "SecretTranscriptText", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 200
+    assert response.json()["provider"] == "google"
+    assert f"provider=gemini http_status={status_code}" in caplog.text
+    assert "mode=vertex_express" in caplog.text
+    assert "AQ.secret-vertex-express-key-789" not in caplog.text
+    assert "SecretTranscriptText" not in caplog.text
 
 
 def test_translate_uses_azure_when_key_configured(monkeypatch, caplog):

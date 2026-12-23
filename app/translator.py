@@ -126,6 +126,10 @@ def _translate_gemini(text: str, source_lang: str, target_lang: str) -> str:
     if source_lang.lower() == target_lang.lower():
         return text
 
+    model_id = os.getenv("GEMINI_MODEL", GEMINI_MODEL).strip() or "gemini-2.0-flash"
+    is_vertex_express = api_key.startswith("AQ.")
+    mode = "vertex_express" if is_vertex_express else "ai_studio"
+
     src_name = LANGUAGE_NAMES.get(source_lang.lower(), source_lang)
     tgt_name = LANGUAGE_NAMES.get(target_lang.lower(), target_lang)
     prompt = (
@@ -134,9 +138,19 @@ def _translate_gemini(text: str, source_lang: str, target_lang: str) -> str:
         f"{text}"
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    if is_vertex_express:
+        url = (
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/"
+            f"{model_id}:generateContent"
+        )
+    else:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_id}:generateContent"
+        )
+
     body = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.1},
     }
     req = urllib.request.Request(
@@ -149,21 +163,28 @@ def _translate_gemini(text: str, source_lang: str, target_lang: str) -> str:
         },
         method="POST",
     )
-    http_status, raw_body = _perform_request("gemini", req, timeout=20)
+    try:
+        http_status, raw_body = _perform_request("gemini", req, timeout=20)
+    except TranslationError:
+        logger.warning("Gemini request failed: mode=%s model=%s", mode, model_id)
+        raise
+
     payload = _parse_json("gemini", http_status, raw_body)
 
     try:
         translated = payload["candidates"][0]["content"]["parts"][0]["text"].strip()
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         logger.warning(
-            "Translation failed: provider=gemini http_status=%s error=invalid_payload_structure",
+            "Translation failed: provider=gemini mode=%s http_status=%s error=invalid_payload_structure",
+            mode,
             http_status,
         )
         raise TranslationError("Unexpected response format from gemini.") from exc
 
     if not translated:
         logger.warning(
-            "Translation failed: provider=gemini http_status=%s error=empty_translation",
+            "Translation failed: provider=gemini mode=%s http_status=%s error=empty_translation",
+            mode,
             http_status,
         )
         raise TranslationError("gemini returned an empty translation.")
