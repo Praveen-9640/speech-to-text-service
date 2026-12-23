@@ -10,8 +10,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import MAX_FILE_SIZE, app
+from app.translator import _rate_limited_until
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def clear_rate_limit_cooldown():
+    _rate_limited_until.clear()
+    yield
+    _rate_limited_until.clear()
 
 
 def make_wav(duration_sec: int = 1, sample_rate: int = 16000) -> bytes:
@@ -340,3 +348,76 @@ def test_translate_uses_azure_when_key_configured(monkeypatch, caplog):
     assert response.json()["translated_text"] == "హలో"
     assert response.json()["provider"] == "azure"
     assert "secret-azure-key-456" not in caplog.text
+
+
+def test_translate_403_logs_redacted_error_detail(monkeypatch, caplog):
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.secret-vertex-key-999")
+    err_body = io.BytesIO(
+        json.dumps(
+            {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": "API key AQ.secret-vertex-key-999 lacks permission on aiplatform.googleapis.com",
+                }
+            }
+        ).encode("utf-8")
+    )
+    err_403 = urllib.error.HTTPError(
+        url="https://aiplatform.googleapis.com",
+        code=403,
+        msg="Forbidden",
+        hdrs=None,
+        fp=err_body,
+    )
+    google_resp = MagicMock()
+    google_resp.status = 200
+    google_resp.read.return_value = json.dumps([[["హలో", "Hello"]]]).encode("utf-8")
+    google_cm = MagicMock()
+    google_cm.__enter__.return_value = google_resp
+
+    with caplog.at_level(logging.WARNING, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", side_effect=[err_403, google_cm]):
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 200
+    assert "detail=PERMISSION_DENIED:" in caplog.text
+    assert "[REDACTED]" in caplog.text
+    assert "AQ.secret-vertex-key-999" not in caplog.text
+
+
+def test_translate_skips_rate_limited_provider_during_cooldown():
+    err_429 = urllib.error.HTTPError(
+        url="https://translate.googleapis.com",
+        code=429,
+        msg="Too Many Requests",
+        hdrs=None,
+        fp=None,
+    )
+    clients5_resp = MagicMock()
+    clients5_resp.status = 200
+    clients5_resp.read.return_value = json.dumps(["హలో"]).encode("utf-8")
+    clients5_cm = MagicMock()
+    clients5_cm.__enter__.return_value = clients5_resp
+
+    with patch(
+        "app.translator.urllib.request.urlopen",
+        side_effect=[err_429, clients5_cm, clients5_cm],
+    ) as mock_open:
+        r1 = client.post(
+            "/translate",
+            json={"text": "Hello", "source_language": "en", "target_language": "te"},
+        )
+        r2 = client.post(
+            "/translate",
+            json={"text": "Hello", "source_language": "en", "target_language": "te"},
+        )
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.json()["provider"] == "google_clients5"
+    assert r2.json()["provider"] == "google_clients5"
+    assert mock_open.call_count == 3

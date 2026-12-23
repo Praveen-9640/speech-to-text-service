@@ -1,7 +1,9 @@
 import json
 import logging
 import os
+import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +28,9 @@ AZURE_TRANSLATOR_KEY = os.getenv("AZURE_TRANSLATOR_KEY", "").strip()
 AZURE_TRANSLATOR_REGION = os.getenv("AZURE_TRANSLATOR_REGION", "").strip()
 
 MAX_CHUNK_CHARS = 450
+RATE_LIMIT_COOLDOWN_SECONDS = 60
+_rate_limited_until: dict[str, float] = {}
+_KEY_PATTERN = re.compile(r"\b(?:AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]+)\b")
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -86,6 +91,35 @@ def _classify_url_error(provider: str, exc: urllib.error.URLError) -> str:
     return f"provider={provider} error=connection_error reason={type(reason).__name__}"
 
 
+def _extract_safe_error_detail(exc: urllib.error.HTTPError) -> str:
+    """Read a short, key-redacted error summary from an HTTP error response."""
+    try:
+        raw = exc.read(2048)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    detail = ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                status = err_obj.get("status") or ""
+                msg = err_obj.get("message") or ""
+                detail = f"{status}: {msg}".strip(": ")
+            elif parsed.get("detail") or parsed.get("message"):
+                detail = str(parsed.get("detail") or parsed.get("message"))
+    except json.JSONDecodeError:
+        detail = ""
+
+    if not detail:
+        return ""
+    redacted = _KEY_PATTERN.sub("[REDACTED]", detail)
+    return redacted[:180].replace("\n", " ")
+
+
 def _perform_request(provider: str, req: urllib.request.Request, timeout: int = 15) -> tuple[int, str]:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -93,7 +127,18 @@ def _perform_request(provider: str, req: urllib.request.Request, timeout: int = 
             raw_body = resp.read().decode("utf-8", errors="replace")
             return http_status, raw_body
     except urllib.error.HTTPError as exc:
-        logger.warning("Translation failed: provider=%s http_status=%s", provider, exc.code)
+        if exc.code == 429:
+            _rate_limited_until[provider] = time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS
+        safe_detail = _extract_safe_error_detail(exc)
+        if safe_detail:
+            logger.warning(
+                "Translation failed: provider=%s http_status=%s detail=%s",
+                provider,
+                exc.code,
+                safe_detail,
+            )
+        else:
+            logger.warning("Translation failed: provider=%s http_status=%s", provider, exc.code)
         raise TranslationError(f"{provider} returned HTTP {exc.code}.") from exc
     except urllib.error.URLError as exc:
         logger.warning("Translation failed: %s", _classify_url_error(provider, exc))
@@ -480,9 +525,17 @@ def translate_text(text: str, source_language: str, target_language: str) -> dic
         raise ValueError("Both source_language and target_language are required.")
 
     chain = _get_provider_chain()
-    for idx, provider_name in enumerate(chain):
+    now = time.monotonic()
+    active_chain = [
+        p for p in chain if _rate_limited_until.get(p, 0.0) <= now
+    ]
+    if not active_chain:
+        active_chain = chain
+
+    for idx, provider_name in enumerate(active_chain):
         try:
             translated = PROVIDERS[provider_name](cleaned_text, src, tgt)
+            _rate_limited_until.pop(provider_name, None)
             logger.info(
                 "Translation succeeded: provider=%s pair=%s->%s",
                 provider_name,
@@ -496,17 +549,17 @@ def translate_text(text: str, source_language: str, target_language: str) -> dic
                 "provider": provider_name,
             }
         except TranslationError:
-            if idx + 1 < len(chain):
+            if idx + 1 < len(active_chain):
                 logger.warning(
                     "Triggering translation fallback: failed_provider=%s next_provider=%s",
                     provider_name,
-                    chain[idx + 1],
+                    active_chain[idx + 1],
                 )
             continue
 
     logger.error(
         "All translation providers failed: providers=%s pair=%s->%s",
-        ",".join(chain),
+        ",".join(active_chain),
         src,
         tgt,
     )
