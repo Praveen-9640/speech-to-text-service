@@ -1,181 +1,108 @@
-# Speech-to-Text Service (OpenAI Whisper + FastAPI + React)
+# Speech-to-Text Service
 
-A full-stack speech-to-text web application powered by [OpenAI Whisper](https://github.com/openai/whisper), a Python FastAPI backend, and a React + Vite frontend. Audio transcription runs locally on the backend using Whisper's `base` model, with automatic language detection and no external transcription API calls.
+A full-stack speech-to-text and translation web application built with **FastAPI**, **OpenAI Whisper**, and **React + Vite**.
 
 ## Features
 
-- **Audio File Upload**: Drag-and-drop or browse `.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`, and `.mp4` files (up to 25 MB).
-- **Browser Microphone Recording**: Record directly in the browser with automatic conversion to 16 kHz mono WAV.
-- **Automatic Language Detection**: Returns the detected language code alongside transcribed text and audio duration.
-- **Export Tools**: One-click **Copy Text** and **Download TXT** for generated transcripts.
-- **Input Validation & Error Handling**: Rejects unsupported formats, empty files, and oversized uploads (> 25 MB) with clear error messages.
-- **Interactive API Docs**: Auto-generated OpenAPI/Swagger UI at `/docs`.
+- **Audio Transcription**: Upload `.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`, or `.mp4` files (up to 25 MB) via drag-and-drop or file picker.
+- **Microphone Recording**: Record audio directly in the browser (converted to 16 kHz mono WAV).
+- **Language Detection**: Automatically detects the spoken language and returns audio duration.
+- **Transcript Translation**: Translate generated transcripts into 11 languages (English, Telugu, Hindi, Tamil, Kannada, Malayalam, Spanish, French, German, Japanese, Chinese) using MyMemory.
+- **Export**: Copy or download transcripts and translations as `.txt` files.
 
-## Technology Stack
+## Tech Stack
 
-| Layer | Technology |
-|-------|-----------|
-| Backend | Python 3.12, FastAPI, Uvicorn |
-| Speech Recognition | OpenAI Whisper (`base`), PyTorch, FFmpeg |
-| Frontend | React 19, Vite 6 |
-| Testing | Pytest, HTTPX |
-| Deployment | Render (Backend), Vercel (Frontend), GitHub |
+- **Backend**: Python 3.12, FastAPI, Uvicorn, OpenAI Whisper, PyTorch, FFmpeg
+- **Frontend**: React 19, Vite 6
+- **Testing**: Pytest, HTTPX
+- **Deployment**: Render (Backend), Vercel (Frontend)
 
-## Project Structure
-
-```text
-speech-to-text-service/
-├── app/
-│   ├── __init__.py
-│   ├── main.py              # FastAPI app, CORS configuration, and endpoints
-│   ├── models.py            # Pydantic response schema
-│   └── transcriber.py       # Whisper model loading and inference
-├── tests/
-│   ├── __init__.py
-│   └── test_api.py          # Pytest API test suite
-├── frontend/
-│   ├── .env.example         # Example Vite environment configuration
-│   ├── index.html
-│   ├── package.json
-│   ├── vite.config.js       # Vite config with /api dev proxy
-│   └── src/
-│       ├── api/             # Fetch client using VITE_API_URL
-│       ├── components/      # Uploader, mic recorder, transcript result, icons
-│       ├── utils/           # Browser audio -> 16 kHz WAV encoder
-│       ├── App.jsx
-│       ├── App.css
-│       ├── index.css
-│       └── main.jsx
-├── .python-version          # Pinned Python 3.12.10 for deployment
-├── requirements.txt         # Pinned backend runtime dependencies
-├── requirements-dev.txt     # Backend test dependencies
-├── LICENSE
-└── README.md
-```
-
-## Local Setup
+## Local Setup (Windows)
 
 ### Prerequisites
 
-- **Python 3.12** (tested with `3.12.10`)
-- **Node.js 20+** and **npm**
-- **FFmpeg** installed and available on your system `PATH` (on Windows: `winget install Gyan.FFmpeg`, then restart your terminal)
+- Python 3.12
+- Node.js 20+ and npm
+- FFmpeg on `PATH`:
+  ```powershell
+  winget install Gyan.FFmpeg
+  ```
+  *(Restart your terminal after installing FFmpeg.)*
 
-### 1. Local Backend Setup
-
-From the repository root:
+### 1. Backend
 
 ```powershell
-# Create and activate virtual environment
 python -m venv venv
-venv\Scripts\activate          # Windows
-# source venv/bin/activate     # macOS / Linux
-
-# Upgrade pip and install build helpers required by openai-whisper==20240930
+venv\Scripts\activate
 python -m pip install --upgrade pip
 pip install "setuptools<81" wheel
-
-# Install backend dependencies
 pip install --no-build-isolation -r requirements.txt
+uvicorn app.main:app --reload
 ```
 
-### 2. Local Frontend Setup
+Backend runs at `http://127.0.0.1:8000` (Swagger docs at `http://127.0.0.1:8000/docs`).
+
+### 2. Frontend
+
+Open a second terminal:
 
 ```powershell
 cd frontend
 npm install
-```
-
-By default, `frontend/src/api/transcribe.js` uses `VITE_API_URL` and falls back to `/api`, which `frontend/vite.config.js` proxies to `http://127.0.0.1:8000` during local development.
-
-### 3. Running Both Servers Locally
-
-Open two terminals from the repository root:
-
-**Terminal 1 — Backend (FastAPI + Whisper):**
-```powershell
-venv\Scripts\activate
-uvicorn app.main:app --reload
-```
-Backend runs at `http://127.0.0.1:8000` (Swagger docs at `http://127.0.0.1:8000/docs`).
-
-**Terminal 2 — Frontend (React + Vite):**
-```powershell
-cd frontend
 npm run dev
 ```
-Frontend runs at `http://127.0.0.1:5173`.
 
-### Running Backend Tests
+Frontend runs at `http://127.0.0.1:5173`. In local development, Vite proxies `/api` requests to `http://127.0.0.1:8000`.
+
+### 3. Backend Tests
 
 ```powershell
 pip install -r requirements-dev.txt
 pytest tests/ -v
 ```
 
-## Deployment
-
-### 1. GitHub
-
-Push your repository to your own GitHub repository (do not commit `venv/`, `frontend/node_modules/`, `frontend/dist/`, or `.env` files).
-
-### 2. Backend on Render (Web Service)
-
-Create a new **Web Service** on Render connected to your GitHub repository:
-
-- **Environment:** Python 3 (`.python-version` sets `3.12.10`)
-- **Root Directory:** *(leave blank / repo root)*
-- **Build Command:**
-  ```bash
-  pip install "setuptools<81" wheel && pip install --no-build-isolation -r requirements.txt && mkdir -p .bin && curl -L https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz | tar -xJ --strip-components=1 -C .bin --wildcards '*/ffmpeg'
-  ```
-- **Start Command:**
-  ```bash
-  PATH="$PWD/.bin:$PATH" uvicorn app.main:app --host 0.0.0.0 --port $PORT
-  ```
-- **Environment Variables:**
-  - `CORS_ORIGINS`: Your Vercel frontend URL, e.g. `https://your-app.vercel.app` (no trailing slash, no `*`).
-
-### 3. Frontend on Vercel
-
-Import the same GitHub repository into Vercel:
-
-- **Framework Preset:** Vite
-- **Root Directory:** `frontend`
-- **Build Command:** `npm run build`
-- **Output Directory:** `dist`
-- **Environment Variables:**
-  - `VITE_API_URL`: Your Render backend URL, e.g. `https://your-whisper-api.onrender.com` (no trailing slash).
-
 ## API Endpoints
 
-### `GET /`
-Health check endpoint.
+- **`GET /`** — Health check
+  ```json
+  { "status": "ok", "message": "Whisper API is running" }
+  ```
+- **`POST /transcribe`** — Transcribes `multipart/form-data` `file` (max 25 MB)
+  ```json
+  {
+    "text": "Hello, this is a speech to text verification test.",
+    "language": "en",
+    "duration_seconds": 4.0
+  }
+  ```
+- **`POST /translate`** — Translates transcript text
+  - Request: `{ "text": "...", "source_language": "en", "target_language": "te" }`
+  - Response: `{ "translated_text": "...", "source_language": "en", "target_language": "te", "provider": "mymemory" }`
 
-```json
-{
-  "status": "ok",
-  "message": "Whisper API is running"
-}
-```
+## Deployment
 
-### `POST /transcribe`
-Accepts `multipart/form-data` with a `file` field (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`, `.mp4`, max 25 MB).
+1. **GitHub**: Push the repository to your GitHub account (`venv/`, `frontend/node_modules/`, `frontend/dist/`, and `.env*` are gitignored).
+2. **Render (Backend Web Service)**:
+   - **Environment**: Python 3 (`.python-version` sets `3.12.10`)
+   - **Build Command**:
+     ```bash
+     pip install --no-cache-dir "setuptools<81" wheel && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && pip install --no-cache-dir --no-build-isolation -r requirements.txt && mkdir -p .bin && curl -L https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz | tar -xJ --strip-components=1 -C .bin --wildcards '*/ffmpeg'
+     ```
+   - **Start Command**:
+     ```bash
+     OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PATH="$PWD/.bin:$PATH" uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+     ```
+   - **Environment Variables**:
+     - `WHISPER_MODEL=tiny` *(recommended for Render Free 512 MB RAM instances)*
+     - `TORCH_NUM_THREADS=1`
+     - `CORS_ORIGINS=https://<your-vercel-domain>.vercel.app`
+3. **Vercel (Frontend)**:
+   - **Framework Preset**: Vite
+   - **Root Directory**: `frontend`
+   - **Build Command**: `npm run build`
+   - **Output Directory**: `dist`
+   - **Environment Variable**: `VITE_API_URL=https://<your-render-service>.onrender.com`
 
-**Response (`200 OK`):**
-```json
-{
-  "text": "Hello, this is a speech to text verification test.",
-  "language": "en",
-  "duration_seconds": 4.0
-}
-```
+## Attribution & License
 
-**Error Responses:**
-- `400`: Missing filename, unsupported format, or empty file
-- `413`: File exceeds 25 MB limit
-- `500`: Transcription failure
-
-## License
-
-Released under the MIT License. See [LICENSE](LICENSE) for details.
+Originally based on [dfbetaa/whisper-api](https://github.com/dfbetaa/whisper-api). Released under the MIT License — see [LICENSE](LICENSE) for details.

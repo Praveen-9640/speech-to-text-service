@@ -1,7 +1,10 @@
 import io
+import json
+import logging
 import struct
+import urllib.error
 import wave
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -85,3 +88,189 @@ def test_transcription_error_returns_500():
         )
     assert response.status_code == 500
     assert "Transcription failed" in response.json()["detail"]
+
+
+def test_translate_success():
+    mock_translation = {
+        "translated_text": "హలో",
+        "source_language": "en",
+        "target_language": "te",
+        "provider": "google",
+    }
+    with patch("app.main.translate_text", return_value=mock_translation):
+        response = client.post(
+            "/translate",
+            json={"text": "Hello", "source_language": "en", "target_language": "te"},
+        )
+    assert response.status_code == 200
+    assert response.json() == mock_translation
+
+
+def test_translate_rejects_empty_text():
+    response = client.post(
+        "/translate",
+        json={"text": "   ", "source_language": "en", "target_language": "te"},
+    )
+    assert response.status_code == 400
+    assert "empty" in response.json()["detail"].lower()
+
+
+def test_translate_handles_provider_429_gracefully(caplog):
+    err_429 = urllib.error.HTTPError(
+        url="https://example.com",
+        code=429,
+        msg="Too Many Requests",
+        hdrs=None,
+        fp=None,
+    )
+    with caplog.at_level(logging.WARNING, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", side_effect=err_429):
+            response = client.post(
+                "/translate",
+                json={"text": "SecretUserTranscript", "source_language": "en", "target_language": "te"},
+            )
+    assert response.status_code == 502
+    assert "temporarily unavailable or rate-limited" in response.json()["detail"].lower()
+    assert "provider=google http_status=429" in caplog.text
+    assert "provider=google_clients5 http_status=429" in caplog.text
+    assert "provider=mymemory http_status=429" in caplog.text
+    assert "Triggering translation fallback: failed_provider=google next_provider=google_clients5" in caplog.text
+    assert "SecretUserTranscript" not in caplog.text
+
+
+def test_translate_falls_back_to_google_clients5(caplog):
+    err_429 = urllib.error.HTTPError(
+        url="https://translate.googleapis.com",
+        code=429,
+        msg="Too Many Requests",
+        hdrs=None,
+        fp=None,
+    )
+    clients5_resp = MagicMock()
+    clients5_resp.status = 200
+    clients5_resp.read.return_value = json.dumps(["హలో"]).encode("utf-8")
+    clients5_cm = MagicMock()
+    clients5_cm.__enter__.return_value = clients5_resp
+
+    with caplog.at_level(logging.INFO, logger="app.translator"):
+        with patch(
+            "app.translator.urllib.request.urlopen",
+            side_effect=[err_429, clients5_cm],
+        ):
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["translated_text"] == "హలో"
+    assert body["provider"] == "google_clients5"
+    assert "provider=google http_status=429" in caplog.text
+    assert "Translation succeeded: provider=google_clients5" in caplog.text
+
+
+def test_translate_falls_back_to_mymemory_after_timeout(caplog):
+    err_429 = urllib.error.HTTPError(
+        url="https://translate.googleapis.com",
+        code=429,
+        msg="Too Many Requests",
+        hdrs=None,
+        fp=None,
+    )
+    mymemory_resp = MagicMock()
+    mymemory_resp.status = 200
+    mymemory_resp.read.return_value = json.dumps(
+        {
+            "responseStatus": 200,
+            "quotaFinished": False,
+            "responseData": {"translatedText": "హలో"},
+        }
+    ).encode("utf-8")
+    mymemory_cm = MagicMock()
+    mymemory_cm.__enter__.return_value = mymemory_resp
+
+    with caplog.at_level(logging.INFO, logger="app.translator"):
+        with patch(
+            "app.translator.urllib.request.urlopen",
+            side_effect=[err_429, TimeoutError("timed out"), mymemory_cm],
+        ):
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["translated_text"] == "హలో"
+    assert body["provider"] == "mymemory"
+    assert "provider=google_clients5 error=timeout" in caplog.text
+    assert "Translation succeeded: provider=mymemory" in caplog.text
+
+
+def test_translate_handles_invalid_json_without_crashing(caplog):
+    bad_resp = MagicMock()
+    bad_resp.status = 200
+    bad_resp.read.return_value = b"<html>CAPTCHA</html>"
+    bad_cm = MagicMock()
+    bad_cm.__enter__.return_value = bad_resp
+
+    with caplog.at_level(logging.WARNING, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", return_value=bad_cm):
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 502
+    assert "error=invalid_json" in caplog.text
+
+
+def test_translate_uses_gemini_when_key_configured(monkeypatch, caplog):
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-gemini-key-123")
+    gemini_resp = MagicMock()
+    gemini_resp.status = 200
+    gemini_resp.read.return_value = json.dumps(
+        {
+            "candidates": [
+                {"content": {"parts": [{"text": "హలో"}]}}
+            ]
+        }
+    ).encode("utf-8")
+    gemini_cm = MagicMock()
+    gemini_cm.__enter__.return_value = gemini_resp
+
+    with caplog.at_level(logging.INFO, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", return_value=gemini_cm):
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 200
+    assert response.json()["translated_text"] == "హలో"
+    assert response.json()["provider"] == "gemini"
+    assert "secret-gemini-key-123" not in caplog.text
+
+
+def test_translate_uses_azure_when_key_configured(monkeypatch, caplog):
+    monkeypatch.setenv("AZURE_TRANSLATOR_KEY", "secret-azure-key-456")
+    azure_resp = MagicMock()
+    azure_resp.status = 200
+    azure_resp.read.return_value = json.dumps(
+        [{"translations": [{"text": "హలో"}]}]
+    ).encode("utf-8")
+    azure_cm = MagicMock()
+    azure_cm.__enter__.return_value = azure_resp
+
+    with caplog.at_level(logging.INFO, logger="app.translator"):
+        with patch("app.translator.urllib.request.urlopen", return_value=azure_cm):
+            response = client.post(
+                "/translate",
+                json={"text": "Hello", "source_language": "en", "target_language": "te"},
+            )
+
+    assert response.status_code == 200
+    assert response.json()["translated_text"] == "హలో"
+    assert response.json()["provider"] == "azure"
+    assert "secret-azure-key-456" not in caplog.text
